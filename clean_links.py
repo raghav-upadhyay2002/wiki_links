@@ -1,0 +1,203 @@
+"""
+Collapse duplicate external links (http vs https, www vs bare, trailing slash, tracking params,
+web.archive.org wrappers, ... and optionally real HTTP redirects) into one canonical entry.
+
+Input : CSV from extract_external_links.py  (article,url,anchor_text,location,is_official)
+Output: <prefix>_clean.csv   one row per original link, plus canonical_url / site columns
+        <prefix>_unique.csv  one row per canonical URL (aggregated)
+        <prefix>_sites.csv   one row per site (registered domain) (aggregated)
+
+Usage:
+  python clean_links.py links.csv -o out/links
+  python clean_links.py links.csv -o out/links --resolve-redirects     # follows redirects (network, slow)
+"""
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+import os
+import re
+import sys
+from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
+from typing import Optional
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+
+import requests
+import tldextract
+
+# Offline: use the suffix list bundled with tldextract, never fetch it.
+# include_psl_private_domains: treat foo.blogspot.com / bar.blogspot.com / x.github.io as distinct sites.
+_TLD = tldextract.TLDExtract(suffix_list_urls=(), cache_dir=None, include_psl_private_domains=True)
+
+USER_AGENT = "wiki-external-links-research/0.1 (academic replication script)"
+
+TRACKING_PARAMS = {
+    "fbclid", "gclid", "dclid", "msclkid", "yclid", "mc_cid", "mc_eid", "igshid", "ref", "ref_src",
+    "_ga", "_gl", "cmpid", "campaign", "source", "spm", "share", "feature",
+}
+TRACKING_PREFIXES = ("utm_", "pk_", "hsa_", "mkt_", "ga_")
+
+# web.archive.org/web/20190101000000/https://example.com/x  (also archive.org/wayback/..., id_ / if_ flags)
+_ARCHIVE_RE = re.compile(r"^https?://(?:www\.)?web\.archive\.org/web/\d{1,14}[a-z_]*/(https?:?/?/?.+)$", re.I)
+_INDEX_RE = re.compile(r"/index\.(?:html?|php|asp|aspx|jsp)$", re.I)
+# Hosts whose www/m/mobile prefix is purely cosmetic
+_COSMETIC_SUBDOMAINS = ("www.", "m.", "mobile.")
+
+
+def unwrap_archive(url: str) -> str:
+    """web.archive.org snapshot URLs point at the *original* site; unwrap so they merge with it."""
+    m = _ARCHIVE_RE.match(url)
+    if not m:
+        return url
+    inner = m.group(1)
+    # archive.org sometimes collapses '//' to '/'
+    inner = re.sub(r"^(https?):/{1,2}", r"\1://", inner, flags=re.I)
+    return inner
+
+
+def canonicalize_url(url: str) -> Optional[str]:
+    """Return a scheme-less canonical key 'host/path?query', or None if the URL is unusable."""
+    url = url.strip()
+    if not url:
+        return None
+    if url.startswith("//"):
+        url = "https:" + url
+    url = unwrap_archive(url)
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return None
+    if parts.scheme.lower() not in ("http", "https") or not parts.hostname:
+        return None  # mailto:, ftp:, javascript:, ...
+
+    host = parts.hostname.lower().rstrip(".")
+    for pre in _COSMETIC_SUBDOMAINS:
+        if host.startswith(pre) and host.count(".") >= 2:
+            host = host[len(pre):]
+            break
+    port = f":{parts.port}" if parts.port and parts.port not in (80, 443) else ""
+
+    path = re.sub(r"/{2,}", "/", parts.path) or "/"
+    q = [(k, v) for k, v in parse_qsl(parts.query, keep_blank_values=True)
+         if k.lower() not in TRACKING_PARAMS and not k.lower().startswith(TRACKING_PREFIXES)]
+    query = urlencode(sorted(q))
+
+    # '/x/index.html' == '/x/', but only when there is no query: '/w/index.php?title=X' is a real script call.
+    if not query:
+        path = _INDEX_RE.sub("/", path)
+    if len(path) > 1:
+        path = path.rstrip("/")
+
+    # fragment dropped on purpose (same page); scheme dropped so http/https merge
+    return urlunsplit(("", host + port, path, query, "")).lstrip("/")
+
+
+def site_of(canonical: str) -> str:
+    """Registered domain (e.g. 'news.bbc.co.uk/x' -> 'bbc.co.uk'), the 'same website' level."""
+    host = canonical.split("/", 1)[0].split(":")[0]
+    ext = _TLD(host)
+    return ext.registered_domain or host
+
+
+# --------------------------------------------------------------------------- redirects (optional)
+def resolve_redirect(url: str, timeout: float = 8.0) -> str:
+    """Follow redirects and return the final URL; on any failure return the input."""
+    s = requests.Session()
+    h = {"User-Agent": USER_AGENT}
+    try:
+        r = s.head(url, headers=h, timeout=timeout, allow_redirects=True)
+        if r.status_code >= 400 or r.status_code == 405:  # some servers reject HEAD
+            r = s.get(url, headers=h, timeout=timeout, allow_redirects=True, stream=True)
+            r.close()
+        return r.url
+    except requests.RequestException:
+        return url
+
+
+def resolve_all(urls: list[str], cache_path: str, workers: int = 16) -> dict[str, str]:
+    cache: dict[str, str] = {}
+    if os.path.exists(cache_path):
+        cache = json.load(open(cache_path, encoding="utf-8"))
+    todo = [u for u in urls if u not in cache]
+    print(f"resolving {len(todo)} URLs ({len(urls) - len(todo)} cached)...", file=sys.stderr)
+    with ThreadPoolExecutor(max_workers=workers) as ex:
+        for u, final in zip(todo, ex.map(resolve_redirect, todo)):
+            cache[u] = final
+    json.dump(cache, open(cache_path, "w", encoding="utf-8"))
+    return cache
+
+
+# --------------------------------------------------------------------------- main
+def clean(input_csv: str, prefix: str, resolve: bool, workers: int) -> None:
+    rows = list(csv.DictReader(open(input_csv, newline="", encoding="utf-8")))
+    os.makedirs(os.path.dirname(prefix) or ".", exist_ok=True)
+
+    # Pass 1: offline canonicalization
+    for r in rows:
+        r["canonical_url"] = canonicalize_url(r["url"]) or ""
+
+    # Pass 2 (optional): resolve redirects once per distinct canonical URL, then re-canonicalize
+    if resolve:
+        distinct = sorted({r["canonical_url"] for r in rows if r["canonical_url"]})
+        cache = resolve_all(["https://" + c for c in distinct], prefix + "_redirect_cache.json", workers)
+        for r in rows:
+            if r["canonical_url"]:
+                final = cache.get("https://" + r["canonical_url"], "https://" + r["canonical_url"])
+                r["canonical_url"] = canonicalize_url(final) or r["canonical_url"]
+
+    for r in rows:
+        r["site"] = site_of(r["canonical_url"]) if r["canonical_url"] else ""
+
+    dropped = [r for r in rows if not r["canonical_url"]]
+    rows = [r for r in rows if r["canonical_url"]]
+
+    with open(prefix + "_clean.csv", "w", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=list(rows[0].keys()))
+        w.writeheader()
+        w.writerows(rows)
+
+    def aggregate(key: str, path: str, extra_variants: bool) -> int:
+        g: dict[str, list[dict]] = defaultdict(list)
+        for r in rows:
+            g[r[key]].append(r)
+        with open(path, "w", newline="", encoding="utf-8") as f:
+            cols = [key, "n_links", "n_articles", "locations", "any_official", "articles_sample"]
+            if extra_variants:
+                cols.append("n_original_variants")
+                cols.append("original_variants_sample")
+            w = csv.DictWriter(f, fieldnames=cols)
+            w.writeheader()
+            for k, rs in sorted(g.items(), key=lambda kv: -len(kv[1])):
+                arts = sorted({r["article"] for r in rs})
+                row = {
+                    key: k,
+                    "n_links": len(rs),
+                    "n_articles": len(arts),
+                    "locations": "|".join(sorted({r["location"] for r in rs})),
+                    "any_official": int(any(str(r.get("is_official", "")) == "1" for r in rs)),
+                    "articles_sample": "|".join(arts[:5]),
+                }
+                if extra_variants:
+                    variants = sorted({r["url"] for r in rs})
+                    row["n_original_variants"] = len(variants)
+                    row["original_variants_sample"] = " | ".join(variants[:5])
+                w.writerow(row)
+        return len(g)
+
+    n_unique = aggregate("canonical_url", prefix + "_unique.csv", True)
+    n_sites = aggregate("site", prefix + "_sites.csv", False)
+    n_orig = len({r["url"] for r in rows})
+    print(f"{len(rows)} links -> {n_orig} distinct raw URLs -> {n_unique} canonical URLs -> {n_sites} sites"
+          f" ({len(dropped)} unusable dropped)", file=sys.stderr)
+
+
+if __name__ == "__main__":
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("input_csv")
+    p.add_argument("-o", "--output-prefix", default="links", help="Output path prefix (default: links)")
+    p.add_argument("--resolve-redirects", action="store_true", help="Follow HTTP redirects (network, slow)")
+    p.add_argument("--workers", type=int, default=16)
+    a = p.parse_args()
+    clean(a.input_csv, a.output_prefix, a.resolve_redirects, a.workers)
