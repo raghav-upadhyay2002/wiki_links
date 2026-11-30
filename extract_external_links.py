@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import os
 import pickle
 import re
 import sys
@@ -37,20 +38,21 @@ MARKER_WORDS = ("official", "website", "homepage", "url")  # paper's high-precis
 
 
 # --------------------------------------------------------------------------- fetching
-def fetch_article_html(title: str, session: Optional[requests.Session] = None, retries: int = 3) -> str:
+def fetch_article_html(title: str, session: Optional[requests.Session] = None, retries: int = 6) -> str:
     """Fetch Parsoid HTML for an English Wikipedia article (the same HTML flavour
-    as the WikiHist.html dump, where external links carry rel="mw:ExtLink")."""
+    as the WikiHist.html dump, where external links carry rel="mw:ExtLink").
+    On 429/503 it waits for the server's Retry-After (or exponential backoff) and retries."""
     s = session or requests.Session()
     url = REST_HTML.format(title=quote(title.replace(" ", "_"), safe=""))
     for attempt in range(retries):
         r = s.get(url, headers={"User-Agent": USER_AGENT}, timeout=30)
         if r.status_code == 200:
             return r.text
-        if r.status_code in (429, 503):
-            time.sleep(2 ** attempt)
+        if r.status_code in (429, 503) and attempt < retries - 1:
+            ra = r.headers.get("Retry-After", "")
+            time.sleep(min(float(ra), 60) if ra.isdigit() else min(2 ** (attempt + 1), 60))
             continue
         r.raise_for_status()
-    r.raise_for_status()
     return ""
 
 
@@ -197,7 +199,9 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
     p.add_argument("-o", "--output", default="-", help="CSV output path (default stdout)")
     p.add_argument("--model", help="Pickled official-link classifier; adds an is_official column")
     p.add_argument("--train", help="Labeled CSV to train the official-link classifier (needs --model for output)")
-    p.add_argument("--delay", type=float, default=0.2, help="Seconds between requests")
+    p.add_argument("--delay", type=float, default=0.5, help="Seconds between requests")
+    p.add_argument("--resume", action="store_true",
+                   help="Append to an existing -o file, skipping titles already in it")
     args = p.parse_args(argv)
 
     if args.train:
@@ -214,20 +218,37 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
 
     clf = pickle.load(open(args.model, "rb")) if args.model else None
     fields = ["article", "page_id", "revision_id", "url", "anchor_text", "location", "is_official"]
-    out = sys.stdout if args.output == "-" else open(args.output, "w", newline="", encoding="utf-8")
+    seen_pages: set[str] = set()   # different titles/redirects can resolve to the same page
+    done_titles: set[str] = set()
+    resuming = args.resume and args.output != "-" and os.path.exists(args.output)
+    if resuming:
+        for r in csv.DictReader(open(args.output, newline="", encoding="utf-8")):
+            done_titles.add(r["article"])
+            seen_pages.add(r["page_id"])
+        print(f"resuming: {len(done_titles)} articles already in {args.output}", file=sys.stderr)
+    out = sys.stdout if args.output == "-" else open(args.output, "a" if resuming else "w",
+                                                     newline="", encoding="utf-8")
     w = csv.DictWriter(out, fieldnames=fields, extrasaction="ignore")
-    w.writeheader()
+    if not resuming:
+        w.writeheader()
 
     session = requests.Session()
-    seen_pages: set[str] = set()   # different titles/redirects can resolve to the same page
+    failed: list[str] = []
     for t in titles:
+        if t in done_titles:
+            continue
         try:
             html = fetch_article_html(t, session)
-        except requests.HTTPError as e:
-            print(f"[skip] {t}: {e}", file=sys.stderr)
+        except requests.RequestException as e:
+            print(f"[FAILED] {t}: {e}", file=sys.stderr)
+            failed.append(t)
             continue
         links = extract_external_links(t, html)
-        pid = links[0].page_id if links else ""
+        if not links:
+            print(f"[no external links] {t}", file=sys.stderr)
+            time.sleep(args.delay)
+            continue
+        pid = links[0].page_id
         if pid and pid in seen_pages:
             print(f"[skip] {t}: duplicate of page_id {pid}", file=sys.stderr)
             continue
@@ -242,7 +263,10 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
         time.sleep(args.delay)
     if out is not sys.stdout:
         out.close()
-    return 0
+    if failed:
+        print(f"\n{len(failed)} titles FAILED (network/rate limit). Re-run the same command with --resume "
+              f"to fetch only those.", file=sys.stderr)
+    return 1 if failed else 0
 
 
 if __name__ == "__main__":
