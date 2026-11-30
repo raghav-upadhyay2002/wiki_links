@@ -19,6 +19,7 @@ from __future__ import annotations
 import argparse
 import csv
 import pickle
+import re
 import sys
 import time
 from dataclasses import dataclass, asdict
@@ -61,6 +62,16 @@ class ExtLink:
     anchor_text: str
     location: str          # infobox | body | references
     row_context: str       # text of the enclosing <tr> (used for official-link features)
+    page_id: str = ""      # stable page key (survives renames)
+    revision_id: str = ""  # exact version the links were extracted from
+
+
+def parse_page_ids(soup: BeautifulSoup) -> tuple[str, str]:
+    """Page ID from <meta property="mw:pageId">; revision ID from <html about=".../revision/NNN">."""
+    meta = soup.find("meta", attrs={"property": "mw:pageId"})
+    page_id = meta.get("content", "") if meta else ""
+    m = re.search(r"/revision/(\d+)", (soup.html.get("about", "") if soup.html else ""))
+    return page_id, (m.group(1) if m else "")
 
 
 def _is_external_link(a: Tag) -> bool:
@@ -105,16 +116,20 @@ def _row_context(a: Tag) -> str:
 
 def extract_external_links(article: str, html: str) -> list[ExtLink]:
     soup = BeautifulSoup(html, "lxml")
+    page_id, revision_id = parse_page_ids(soup)
     out: list[ExtLink] = []
     for a in soup.find_all("a", href=True):
         if not _is_external_link(a):
             continue
+        loc = _location(a)
         out.append(ExtLink(
             article=article,
             url=_normalise_url(a["href"]),
             anchor_text=a.get_text(" ", strip=True),
-            location=_location(a),
-            row_context=_row_context(a) if _location(a) == "infobox" else "",
+            location=loc,
+            row_context=_row_context(a) if loc == "infobox" else "",
+            page_id=page_id,
+            revision_id=revision_id,
         ))
     return out
 
@@ -198,12 +213,13 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
         p.error("give at least one title")
 
     clf = pickle.load(open(args.model, "rb")) if args.model else None
-    fields = ["article", "url", "anchor_text", "location", "is_official"]
+    fields = ["article", "page_id", "revision_id", "url", "anchor_text", "location", "is_official"]
     out = sys.stdout if args.output == "-" else open(args.output, "w", newline="", encoding="utf-8")
     w = csv.DictWriter(out, fieldnames=fields, extrasaction="ignore")
     w.writeheader()
 
     session = requests.Session()
+    seen_pages: set[str] = set()   # different titles/redirects can resolve to the same page
     for t in titles:
         try:
             html = fetch_article_html(t, session)
@@ -211,6 +227,11 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
             print(f"[skip] {t}: {e}", file=sys.stderr)
             continue
         links = extract_external_links(t, html)
+        pid = links[0].page_id if links else ""
+        if pid and pid in seen_pages:
+            print(f"[skip] {t}: duplicate of page_id {pid}", file=sys.stderr)
+            continue
+        seen_pages.add(pid)
         for l in links:
             row = asdict(l)
             row["is_official"] = ""

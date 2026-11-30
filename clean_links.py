@@ -152,6 +152,8 @@ def clean(input_csv: str, prefix: str, resolve: bool, workers: int) -> None:
 
     dropped = [r for r in rows if not r["canonical_url"]]
     rows = [r for r in rows if r["canonical_url"]]
+    if not rows:
+        sys.exit(f"No usable links in {input_csv} (empty file, or every URL was invalid).")
 
     with open(prefix + "_clean.csv", "w", newline="", encoding="utf-8") as f:
         w = csv.DictWriter(f, fieldnames=list(rows[0].keys()))
@@ -170,11 +172,13 @@ def clean(input_csv: str, prefix: str, resolve: bool, workers: int) -> None:
             w = csv.DictWriter(f, fieldnames=cols)
             w.writeheader()
             for k, rs in sorted(g.items(), key=lambda kv: -len(kv[1])):
+                # count articles by stable page_id when present (falls back to title for old CSVs)
+                n_pages = len({r.get("page_id") or r["article"] for r in rs})
                 arts = sorted({r["article"] for r in rs})
                 row = {
                     key: k,
                     "n_links": len(rs),
-                    "n_articles": len(arts),
+                    "n_articles": n_pages,
                     "locations": "|".join(sorted({r["location"] for r in rs})),
                     "any_official": int(any(str(r.get("is_official", "")) == "1" for r in rs)),
                     "articles_sample": "|".join(arts[:5]),
