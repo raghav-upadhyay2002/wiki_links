@@ -26,7 +26,6 @@ Usage:
 from __future__ import annotations
 
 import argparse
-import calendar
 import csv
 import os
 import sys
@@ -35,9 +34,9 @@ from datetime import date
 
 import requests
 
-from clean_links import canonicalize_url, site_of
-from extract_external_links import extract_external_links, fetch_article_html
-from extract_historical_links import STEP_MONTHS, resolve_titles, revision_at, snapshot_dates
+from clean_links import canonicalize_url, is_wikimedia, site_of
+from extract_external_links import (STEP_MONTHS, extract_external_links, fetch_article_html,
+                                    resolve_titles, revision_at, snapshot_dates)
 
 FIELDS = ["article", "page_id", "url", "canonical_url", "site", "article_existed_at_baseline",
           "first_seen_snapshot", "first_seen_revision_id", "first_seen_revision_ts",
@@ -45,27 +44,10 @@ FIELDS = ["article", "page_id", "url", "canonical_url", "site", "article_existed
           "first_absent_snapshot_after_last_seen"]
 
 
-def _step(start: date, end: date, freq: str) -> list[date]:
-    """Snapshot dates after `start` up to `end`. Yearly keeps the exact month/day (2016-12-31 -> 2017-12-31 ...)."""
-    if freq != "yearly":
-        return snapshot_dates(start, end, freq)[1:]
-    out = []
-    for y in range(start.year + 1, end.year + 1):
-        d = date(y, start.month, min(start.day, calendar.monthrange(y, start.month)[1]))
-        if d <= end:
-            out.append(d)
-    return out
-
-
 def build_dates(start: date, end: date, present: date, freq: str, track_freq: str) -> list[date]:
-    window = [start] + _step(start, end, freq)
-    if window[-1] != end:
-        window.append(end)
-    after = _step(end, present, track_freq)
-    if not after or after[-1] != present:
-        after.append(present)
+    """baseline (start) + window snapshots up to end + follow-up snapshots up to the present."""
     out: list[date] = []
-    for d in window + after:
+    for d in snapshot_dates(start, end, freq) + snapshot_dates(end, present, track_freq)[1:]:
         if not out or d > out[-1]:
             out.append(d)
     return out
@@ -78,7 +60,7 @@ def ref_links(article: str, html: str) -> dict[str, str]:
         if l.location != "references":
             continue
         c = canonicalize_url(l.url)
-        if c and c not in out:
+        if c and not is_wikimedia(c) and c not in out:   # Wikimedia-owned sites are not external references
             out[c] = l.url
     return out
 

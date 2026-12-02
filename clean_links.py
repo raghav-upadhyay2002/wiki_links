@@ -94,6 +94,20 @@ def canonicalize_url(url: str) -> Optional[str]:
     return urlunsplit(("", host + port, path, query, "")).lstrip("/")
 
 
+# Wikimedia-owned hosts are not "external" content (Web2Wiki's domain table also excludes wikipedia.org
+# and wikidata.org). Matches the host itself and any subdomain, e.g. de.wikipedia.org, geohack.toolforge.org.
+WIKIMEDIA_DOMAINS = (
+    "wikipedia.org", "wikidata.org", "wikimedia.org", "wikimediafoundation.org", "mediawiki.org",
+    "wikibooks.org", "wikinews.org", "wikiquote.org", "wikisource.org", "wikiversity.org",
+    "wikivoyage.org", "wiktionary.org", "wikifunctions.org", "toolforge.org", "wmflabs.org",
+)
+
+
+def is_wikimedia(canonical: str) -> bool:
+    host = canonical.split("/", 1)[0].split(":")[0]
+    return any(host == d or host.endswith("." + d) for d in WIKIMEDIA_DOMAINS)
+
+
 def site_of(canonical: str) -> str:
     """Registered domain (e.g. 'news.bbc.co.uk/x' -> 'bbc.co.uk'), the 'same website' level."""
     host = canonical.split("/", 1)[0].split(":")[0]
@@ -130,7 +144,8 @@ def resolve_all(urls: list[str], cache_path: str, workers: int = 16) -> dict[str
 
 
 # --------------------------------------------------------------------------- main
-def clean(input_csv: str, prefix: str, resolve: bool, workers: int, aggregates: bool = False) -> None:
+def clean(input_csv: str, prefix: str, resolve: bool, workers: int, aggregates: bool = False,
+          keep_wikimedia: bool = False) -> None:
     rows = list(csv.DictReader(open(input_csv, newline="", encoding="utf-8")))
     os.makedirs(os.path.dirname(prefix) or ".", exist_ok=True)
 
@@ -152,6 +167,10 @@ def clean(input_csv: str, prefix: str, resolve: bool, workers: int, aggregates: 
 
     dropped = [r for r in rows if not r["canonical_url"]]
     rows = [r for r in rows if r["canonical_url"]]
+    n_wm = 0
+    if not keep_wikimedia:
+        n_wm = sum(is_wikimedia(r["canonical_url"]) for r in rows)
+        rows = [r for r in rows if not is_wikimedia(r["canonical_url"])]
     if not rows:
         sys.exit(f"No usable links in {input_csv} (empty file, or every URL was invalid).")
 
@@ -188,7 +207,8 @@ def clean(input_csv: str, prefix: str, resolve: bool, workers: int, aggregates: 
         w.writeheader()
         w.writerows(dedup)
     print(f"{len(rows)} links -> {len(dedup)} unique links across "
-          f"{len({e['article'] for e in dedup})} articles ({len(dropped)} unusable dropped) -> {prefix}_dedup.csv",
+          f"{len({e['article'] for e in dedup})} articles ({len(dropped)} unusable and {n_wm} Wikimedia-owned "
+          f"links dropped) -> {prefix}_dedup.csv",
           file=sys.stderr)
     if not aggregates:
         return
@@ -242,5 +262,7 @@ if __name__ == "__main__":
     p.add_argument("--workers", type=int, default=16)
     p.add_argument("--aggregates", action="store_true",
                    help="Also write _clean/_unique/_sites CSVs with counts across articles")
+    p.add_argument("--keep-wikimedia", action="store_true",
+                   help="Keep links to Wikimedia-owned sites (wikipedia.org, wikidata.org, toolforge.org, ...); dropped by default")
     a = p.parse_args()
-    clean(a.input_csv, a.output_prefix, a.resolve_redirects, a.workers, a.aggregates)
+    clean(a.input_csv, a.output_prefix, a.resolve_redirects, a.workers, a.aggregates, a.keep_wikimedia)
