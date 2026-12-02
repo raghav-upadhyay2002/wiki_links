@@ -3,9 +3,9 @@ Collapse duplicate external links (http vs https, www vs bare, trailing slash, t
 web.archive.org wrappers, ... and optionally real HTTP redirects) into one canonical entry.
 
 Input : CSV from extract_external_links.py  (article,url,anchor_text,location,is_official)
-Output: <prefix>_clean.csv   one row per original link, plus canonical_url / site columns
-        <prefix>_unique.csv  one row per canonical URL (aggregated)
-        <prefix>_sites.csv   one row per site (registered domain) (aggregated)
+Output: <prefix>_dedup.csv   one row per UNIQUE link per article (no counts)  <- default
+        with --aggregates also: <prefix>_clean.csv (all rows + canonical_url/site),
+        <prefix>_unique.csv and <prefix>_sites.csv (counts across articles)
 
 Usage:
   python clean_links.py links.csv -o out/links
@@ -130,7 +130,7 @@ def resolve_all(urls: list[str], cache_path: str, workers: int = 16) -> dict[str
 
 
 # --------------------------------------------------------------------------- main
-def clean(input_csv: str, prefix: str, resolve: bool, workers: int) -> None:
+def clean(input_csv: str, prefix: str, resolve: bool, workers: int, aggregates: bool = False) -> None:
     rows = list(csv.DictReader(open(input_csv, newline="", encoding="utf-8")))
     os.makedirs(os.path.dirname(prefix) or ".", exist_ok=True)
 
@@ -155,6 +155,45 @@ def clean(input_csv: str, prefix: str, resolve: bool, workers: int) -> None:
     if not rows:
         sys.exit(f"No usable links in {input_csv} (empty file, or every URL was invalid).")
 
+    # ---- default output: every unique link per article, no counts ----
+    def best_url(variants: list[str]) -> str:
+        """Representative original URL: prefer live-site https over archive wrappers, then shortest."""
+        return sorted(variants, key=lambda u: ("web.archive.org" in u, not u.startswith("https"), len(u)))[0]
+
+    by_article: dict[tuple, dict] = {}
+    for r in rows:
+        # snapshot_date (historical runs) keeps the same link in different years as separate rows
+        key = (r.get("page_id") or r["article"], r.get("snapshot_date", ""), r["canonical_url"])
+        e = by_article.setdefault(key, {
+            "snapshot_date": r.get("snapshot_date", ""), "revision_timestamp": r.get("revision_timestamp", ""),
+            "article": r["article"], "page_id": r.get("page_id", ""), "revision_id": r.get("revision_id", ""),
+            "canonical_url": r["canonical_url"], "site": r["site"], "_variants": [], "_locs": set(),
+            "is_official": "",
+        })
+        e["_variants"].append(r["url"])
+        e["_locs"].add(r["location"])
+        if str(r.get("is_official", "")) == "1":
+            e["is_official"] = "1"
+    dedup = []
+    for e in by_article.values():
+        e["url"] = best_url(e.pop("_variants"))
+        e["location"] = "|".join(sorted(e.pop("_locs")))
+        dedup.append(e)
+    dedup.sort(key=lambda e: (e["article"], e["snapshot_date"], e["canonical_url"]))
+    cols = ["article", "page_id", "revision_id", "url", "canonical_url", "site", "location", "is_official"]
+    if "snapshot_date" in rows[0]:
+        cols = ["snapshot_date", "revision_timestamp"] + cols
+    with open(prefix + "_dedup.csv", "w", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=cols, extrasaction="ignore")
+        w.writeheader()
+        w.writerows(dedup)
+    print(f"{len(rows)} links -> {len(dedup)} unique links across "
+          f"{len({e['article'] for e in dedup})} articles ({len(dropped)} unusable dropped) -> {prefix}_dedup.csv",
+          file=sys.stderr)
+    if not aggregates:
+        return
+
+    # ---- optional: cross-article aggregates with counts (--aggregates) ----
     with open(prefix + "_clean.csv", "w", newline="", encoding="utf-8") as f:
         w = csv.DictWriter(f, fieldnames=list(rows[0].keys()))
         w.writeheader()
@@ -192,9 +231,7 @@ def clean(input_csv: str, prefix: str, resolve: bool, workers: int) -> None:
 
     n_unique = aggregate("canonical_url", prefix + "_unique.csv", True)
     n_sites = aggregate("site", prefix + "_sites.csv", False)
-    n_orig = len({r["url"] for r in rows})
-    print(f"{len(rows)} links -> {n_orig} distinct raw URLs -> {n_unique} canonical URLs -> {n_sites} sites"
-          f" ({len(dropped)} unusable dropped)", file=sys.stderr)
+    print(f"aggregates: {n_unique} canonical URLs, {n_sites} sites", file=sys.stderr)
 
 
 if __name__ == "__main__":
@@ -203,5 +240,7 @@ if __name__ == "__main__":
     p.add_argument("-o", "--output-prefix", default="links", help="Output path prefix (default: links)")
     p.add_argument("--resolve-redirects", action="store_true", help="Follow HTTP redirects (network, slow)")
     p.add_argument("--workers", type=int, default=16)
+    p.add_argument("--aggregates", action="store_true",
+                   help="Also write _clean/_unique/_sites CSVs with counts across articles")
     a = p.parse_args()
-    clean(a.input_csv, a.output_prefix, a.resolve_redirects, a.workers)
+    clean(a.input_csv, a.output_prefix, a.resolve_redirects, a.workers, a.aggregates)

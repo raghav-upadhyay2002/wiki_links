@@ -38,12 +38,16 @@ MARKER_WORDS = ("official", "website", "homepage", "url")  # paper's high-precis
 
 
 # --------------------------------------------------------------------------- fetching
-def fetch_article_html(title: str, session: Optional[requests.Session] = None, retries: int = 6) -> str:
+def fetch_article_html(title: str, session: Optional[requests.Session] = None, retries: int = 6,
+                       revision: Optional[str] = None) -> str:
     """Fetch Parsoid HTML for an English Wikipedia article (the same HTML flavour
     as the WikiHist.html dump, where external links carry rel="mw:ExtLink").
+    Pass `revision` (a revision ID) to get a past version instead of the latest.
     On 429/503 it waits for the server's Retry-After (or exponential backoff) and retries."""
     s = session or requests.Session()
     url = REST_HTML.format(title=quote(title.replace(" ", "_"), safe=""))
+    if revision:
+        url += f"/{revision}"
     for attempt in range(retries):
         r = s.get(url, headers={"User-Agent": USER_AGENT}, timeout=30)
         if r.status_code == 200:
