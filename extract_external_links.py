@@ -136,6 +136,34 @@ def revision_at(session: requests.Session, page_id: int, when: date) -> Optional
     return str(revs[0]["revid"]), revs[0]["timestamp"]
 
 
+def revisions_between(session: requests.Session, page_id: int, since: date,
+                      until: Optional[date] = None) -> list[tuple[str, str]]:
+    """Every revision of a page, oldest first, as (revision_id, timestamp): the version that was live
+    on `since` (it stays the article until the first later edit) plus every edit after `since`
+    up to `until` (default: now)."""
+    out: list[tuple[str, str]] = []
+    base = revision_at(session, page_id, since)
+    if base:
+        out.append(base)
+    params = {"action": "query", "pageids": page_id, "prop": "revisions", "rvprop": "ids|timestamp",
+              "rvlimit": 500, "rvdir": "newer",
+              "rvstart": datetime(since.year, since.month, since.day, tzinfo=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}
+    if until:
+        params["rvend"] = datetime(until.year, until.month, until.day, tzinfo=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    seen = {r[0] for r in out}
+    while True:
+        j = api_get(session, params)
+        pages = j.get("query", {}).get("pages", [])
+        for r in (pages[0].get("revisions") or []) if pages else []:
+            if str(r["revid"]) not in seen:
+                out.append((str(r["revid"]), r["timestamp"]))
+                seen.add(str(r["revid"]))
+        if "continue" not in j:
+            return out
+        params.update(j["continue"])
+        time.sleep(0.2)
+
+
 # --------------------------------------------------------------------------- parsing
 @dataclass
 class ExtLink:
@@ -301,6 +329,13 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
     p.add_argument("--start", help="Range of dates: first date (with --end and --freq)")
     p.add_argument("--end", help="Range of dates: last date (always included)")
     p.add_argument("--freq", choices=list(STEP_MONTHS), default="yearly", help="Spacing for --start/--end")
+    p.add_argument("--all-revisions", action="store_true",
+                   help="Get EVERY version (every edit) of each article from --since to --until, not just dates")
+    p.add_argument("--since", default="2019-01-01", metavar="YYYY-MM-DD",
+                   help="With --all-revisions: first date (default 2019-01-01)")
+    p.add_argument("--until", metavar="YYYY-MM-DD", help="With --all-revisions: last date (default: now)")
+    p.add_argument("--max-revisions", type=int, metavar="N",
+                   help="With --all-revisions: skip articles that have more than N revisions in the range")
     p.add_argument("--model", help="Pickled official-link classifier; adds an is_official column")
     p.add_argument("--train", help="Labeled CSV to train the official-link classifier (needs --model for output)")
     p.add_argument("--delay", type=float, default=0.5, help="Seconds between requests")
@@ -320,11 +355,17 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
     if not titles:
         p.error("give at least one title")
     dates = _parse_dates(args, p)
+    if args.all_revisions and dates is not None:
+        p.error("--all-revisions cannot be combined with --date/--start/--end")
+    dated = dates is not None or args.all_revisions   # output has snapshot_date + revision_timestamp
 
     clf = pickle.load(open(args.model, "rb")) if args.model else None
     fields = ["article", "page_id", "revision_id", "url", "anchor_text", "location", "is_official"]
     if dates:
         fields = ["snapshot_date", "revision_timestamp"] + fields
+    elif args.all_revisions:
+        fields = ["revision_timestamp"] + fields      # every version: no snapshot_date needed
+    if dates:
         print(f"{len(titles)} articles x {len(dates)} snapshots: {dates[0]} .. {dates[-1]}", file=sys.stderr)
 
     done: set[tuple[str, str]] = set()      # (page_id, snapshot_date) in dated mode; (article, "") in current mode
@@ -332,8 +373,9 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
     resuming = args.resume and args.output != "-" and os.path.exists(args.output)
     if resuming:
         for r in csv.DictReader(open(args.output, newline="", encoding="utf-8")):
-            done.add((r["page_id"], r.get("snapshot_date", "")) if dates else (r["article"], ""))
-            if not dates:
+            done.add((r["page_id"], r.get("snapshot_date") or r.get("revision_timestamp", "")) if dated
+                     else (r["article"], ""))
+            if not dated:
                 seen_pages.add(r["page_id"])
         print(f"resuming: {len(done)} already in {args.output}", file=sys.stderr)
     out = sys.stdout if args.output == "-" else open(args.output, "a" if resuming else "w",
@@ -345,7 +387,51 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
     session = requests.Session()
     failed = 0
 
-    if dates is None:
+    if args.all_revisions:
+        # ------------------------------------------------ every revision from --since to --until
+        since = date.fromisoformat(args.since)
+        until = date.fromisoformat(args.until) if args.until else None
+        ids = resolve_titles(session, titles)
+        for t in titles:
+            if t not in ids:
+                print(f"[skip] {t}: page not found", file=sys.stderr)
+                continue
+            pid, cur_title = ids[t]
+            if str(pid) in seen_pages:
+                print(f"[skip] {t}: duplicate of page_id {pid}", file=sys.stderr)
+                continue
+            seen_pages.add(str(pid))
+            try:
+                revs = revisions_between(session, pid, since, until)
+            except requests.RequestException as e:
+                print(f"[FAILED] {t}: listing revisions: {e}", file=sys.stderr)
+                failed += 1
+                continue
+            if args.max_revisions and len(revs) > args.max_revisions:
+                print(f"[skip] {t}: {len(revs)} revisions (more than --max-revisions {args.max_revisions})",
+                      file=sys.stderr)
+                continue
+            print(f"{t}: {len(revs)} revisions to fetch", file=sys.stderr)
+            n_ok = 0
+            for revid, rts in revs:
+                if (str(pid), rts) in done:
+                    continue
+                try:
+                    links = extract_external_links(t, fetch_article_html(cur_title, session, revision=revid))
+                except requests.RequestException as e:
+                    print(f"[FAILED] {t} rev {revid} ({rts}): {e}", file=sys.stderr)
+                    failed += 1
+                    continue
+                for l in links:
+                    row = asdict(l)
+                    row.update(revision_timestamp=rts, page_id=pid,
+                               revision_id=revid, is_official=_official(clf, l))
+                    w.writerow(row)
+                out.flush()
+                n_ok += 1
+                time.sleep(args.delay)
+            print(f"{t}: {n_ok}/{len(revs)} revisions saved", file=sys.stderr)
+    elif dates is None:
         # ------------------------------------------------ current version of each article
         for t in titles:
             if (t, "") in done:

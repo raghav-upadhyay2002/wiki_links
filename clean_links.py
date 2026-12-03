@@ -145,7 +145,7 @@ def resolve_all(urls: list[str], cache_path: str, workers: int = 16) -> dict[str
 
 # --------------------------------------------------------------------------- main
 def clean(input_csv: str, prefix: str, resolve: bool, workers: int, aggregates: bool = False,
-          keep_wikimedia: bool = False) -> None:
+          keep_wikimedia: bool = False, simple: bool = False) -> None:
     rows = list(csv.DictReader(open(input_csv, newline="", encoding="utf-8")))
     os.makedirs(os.path.dirname(prefix) or ".", exist_ok=True)
 
@@ -182,12 +182,13 @@ def clean(input_csv: str, prefix: str, resolve: bool, workers: int, aggregates: 
     by_article: dict[tuple, dict] = {}
     for r in rows:
         # snapshot_date (historical runs) keeps the same link in different years as separate rows
-        key = (r.get("page_id") or r["article"], r.get("snapshot_date", ""), r["canonical_url"])
+        key = (r.get("page_id") or r["article"], r.get("snapshot_date") or r.get("revision_timestamp", ""),
+               r["canonical_url"])
         e = by_article.setdefault(key, {
             "snapshot_date": r.get("snapshot_date", ""), "revision_timestamp": r.get("revision_timestamp", ""),
             "article": r["article"], "page_id": r.get("page_id", ""), "revision_id": r.get("revision_id", ""),
             "canonical_url": r["canonical_url"], "site": r["site"], "_variants": [], "_locs": set(),
-            "is_official": "",
+            "anchor_text": r.get("anchor_text", ""), "is_official": "",
         })
         e["_variants"].append(r["url"])
         e["_locs"].add(r["location"])
@@ -198,10 +199,13 @@ def clean(input_csv: str, prefix: str, resolve: bool, workers: int, aggregates: 
         e["url"] = best_url(e.pop("_variants"))
         e["location"] = "|".join(sorted(e.pop("_locs")))
         dedup.append(e)
-    dedup.sort(key=lambda e: (e["article"], e["snapshot_date"], e["canonical_url"]))
-    cols = ["article", "page_id", "revision_id", "url", "canonical_url", "site", "location", "is_official"]
+    dedup.sort(key=lambda e: (e["article"], e["snapshot_date"] or e["revision_timestamp"], e["canonical_url"]))
+    cols = ["article", "page_id", "revision_id", "url", "canonical_url", "site", "anchor_text", "location",
+            "is_official"]
     if "snapshot_date" in rows[0]:
         cols = ["snapshot_date", "revision_timestamp"] + cols
+    elif "revision_timestamp" in rows[0]:      # every-version runs: no snapshot_date column
+        cols = ["revision_timestamp"] + cols
     with open(prefix + "_dedup.csv", "w", newline="", encoding="utf-8") as f:
         w = csv.DictWriter(f, fieldnames=cols, extrasaction="ignore")
         w.writeheader()
@@ -210,6 +214,14 @@ def clean(input_csv: str, prefix: str, resolve: bool, workers: int, aggregates: 
           f"{len({e['article'] for e in dedup})} articles ({len(dropped)} unusable and {n_wm} Wikimedia-owned "
           f"links dropped) -> {prefix}_dedup.csv",
           file=sys.stderr)
+    if simple:
+        # Compact file: one row per unique URL per article version, only the core columns.
+        scols = ["revision_timestamp", "article", "page_id", "revision_id", "url", "anchor_text", "location"]
+        with open(prefix + "_simple.csv", "w", newline="", encoding="utf-8") as f:
+            w = csv.DictWriter(f, fieldnames=scols, extrasaction="ignore")
+            w.writeheader()
+            w.writerows(dedup)
+        print(f"{len(dedup)} rows -> {prefix}_simple.csv", file=sys.stderr)
     if not aggregates:
         return
 
@@ -264,5 +276,7 @@ if __name__ == "__main__":
                    help="Also write _clean/_unique/_sites CSVs with counts across articles")
     p.add_argument("--keep-wikimedia", action="store_true",
                    help="Keep links to Wikimedia-owned sites (wikipedia.org, wikidata.org, toolforge.org, ...); dropped by default")
+    p.add_argument("--simple", action="store_true",
+                   help="Also write <prefix>_simple.csv: revision_timestamp, article, page_id, revision_id, url, anchor_text, location")
     a = p.parse_args()
-    clean(a.input_csv, a.output_prefix, a.resolve_redirects, a.workers, a.aggregates, a.keep_wikimedia)
+    clean(a.input_csv, a.output_prefix, a.resolve_redirects, a.workers, a.aggregates, a.keep_wikimedia, a.simple)
