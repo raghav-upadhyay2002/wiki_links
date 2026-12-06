@@ -102,6 +102,11 @@ MARKER_WORDS = ("official", "website", "homepage", "url")  # paper's high-precis
 
 
 # --------------------------------------------------------------------------- fetching
+class RevisionHidden(Exception):
+    """The revision's text is hidden (revision-deleted/suppressed): Wikipedia answers 403 and it never
+    becomes available, so retrying is pointless. Callers skip the version and note it."""
+
+
 def fetch_article_html(title: str, session: Optional[requests.Session] = None, retries: int = 6,
                        revision: Optional[str] = None) -> str:
     """Fetch Parsoid HTML for an English Wikipedia article (the same HTML flavour
@@ -122,6 +127,8 @@ def fetch_article_html(title: str, session: Optional[requests.Session] = None, r
             raise
         if r.status_code == 200:
             return r.text
+        if r.status_code == 403 and revision and "rest-permission-denied-revision" in r.text:
+            raise RevisionHidden(f"revision {revision} of '{title}' is hidden (deleted text)")
         if r.status_code in (429, 503) and attempt < retries - 1:
             ra = r.headers.get("Retry-After", "")
             _wait(min(float(ra), 60) if ra.isdigit() else min(2 ** (attempt + 1), 60),
@@ -251,7 +258,7 @@ def _fetch_many(title: str, cur_title: str, revids: list[str], workers: int, del
         for rv in revids:
             try:
                 out.append((rv, one(rv)))
-            except requests.RequestException as e:
+            except (requests.RequestException, RevisionHidden) as e:
                 out.append((rv, e))
         return out
     with ThreadPoolExecutor(max_workers=workers) as ex:
@@ -259,7 +266,7 @@ def _fetch_many(title: str, cur_title: str, revids: list[str], workers: int, del
         for rv, f in futs:
             try:
                 out.append((rv, f.result()))
-            except requests.RequestException as e:
+            except (requests.RequestException, RevisionHidden) as e:
                 out.append((rv, e))
     return out
 
@@ -505,6 +512,8 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
             if not dated:
                 seen_pages.add(r["page_id"])
         print(f"resuming: {len(done)} already in {args.output}", file=sys.stderr)
+    if args.output != "-":
+        os.makedirs(os.path.dirname(args.output) or ".", exist_ok=True)   # e.g. -o data/out.csv
     out = sys.stdout if args.output == "-" else open(args.output, "a" if resuming else "w",
                                                      newline="", encoding="utf-8")
     w = csv.DictWriter(out, fieldnames=fields, extrasaction="ignore")
@@ -513,6 +522,7 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
 
     session = requests.Session()
     failed = 0
+    n_hidden = 0     # versions whose text Wikipedia has deleted (skipped, not an error)
 
     if args.all_revisions:
         # ------------------------------------------------ every revision from --since to --until
@@ -555,6 +565,11 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
                 for (revid, rts), res in pairs:
                     try:
                         links = res.result() if hasattr(res, "result") else res
+                    except RevisionHidden:
+                        print(f"[hidden] {t} rev {revid} ({rts}): text deleted on Wikipedia, version skipped",
+                              file=sys.stderr)
+                        n_hidden += 1
+                        continue
                     except requests.RequestException as e:
                         print(f"[FAILED] {t} rev {revid} ({rts}): {e}", file=sys.stderr)
                         failed += 1
@@ -640,6 +655,7 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
                 need.append(revid)
             results: dict[str, list] = {}
             failed_revs: set[str] = set()
+            hidden_revs: set[str] = set()
             st = {"pos": 0, "prev": None, "kept": 0, "stop": False}
             t_start, w_n, w_s = time.time(), WAITS["n"], WAITS["seconds"]
 
@@ -651,6 +667,8 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
                     if (pid_s, ds) in done:                # already in the output file (resume)
                         if only:
                             st["prev"] = frozenset(file_keys.get((pid_s, ds), ()))
+                    elif revid in hidden_revs:
+                        pass                               # deleted text: nothing to save, nothing to wait for
                     elif revid in failed_revs:
                         if only:                           # keep order: resume continues from here
                             st["stop"] = True
@@ -679,7 +697,11 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
             for i in range(0, len(need), window):
                 chunk = need[i:i + window]
                 for revid, res in _fetch_many(t, cur_title, chunk, args.workers, args.delay, session):
-                    if isinstance(res, Exception):
+                    if isinstance(res, RevisionHidden):
+                        print(f"[hidden] {t} rev {revid}: text deleted on Wikipedia, version skipped", file=sys.stderr)
+                        n_hidden += 1
+                        hidden_revs.add(revid)
+                    elif isinstance(res, Exception):
                         print(f"[FAILED] {t} rev {revid}: {res}", file=sys.stderr)
                         failed += 1
                         failed_revs.add(revid)
@@ -698,6 +720,9 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
 
     if out is not sys.stdout:
         out.close()
+    if n_hidden:
+        print(f"\n{n_hidden} versions skipped because Wikipedia has deleted their text (not an error).",
+              file=sys.stderr)
     if failed:
         print(f"\n{failed} FAILED (network/rate limit). Re-run the same command with --resume "
               f"to fetch only those.", file=sys.stderr)

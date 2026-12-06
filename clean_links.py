@@ -77,7 +77,11 @@ def canonicalize_url(url: str) -> Optional[str]:
         if host.startswith(pre) and host.count(".") >= 2:
             host = host[len(pre):]
             break
-    port = f":{parts.port}" if parts.port and parts.port not in (80, 443) else ""
+    try:
+        port_n = parts.port
+    except ValueError:
+        return None  # malformed port, e.g. 'http://host:10.1017/...': unusable
+    port = f":{port_n}" if port_n and port_n not in (80, 443) else ""
 
     path = re.sub(r"/{2,}", "/", parts.path) or "/"
     q = [(k, v) for k, v in parse_qsl(parts.query, keep_blank_values=True)
@@ -216,12 +220,27 @@ def clean(input_csv: str, prefix: str, resolve: bool, workers: int, aggregates: 
           file=sys.stderr)
     if simple:
         # Compact file: one row per unique URL per article version, only the core columns.
-        scols = ["revision_timestamp", "article", "page_id", "revision_id", "url", "anchor_text", "location"]
+        # Snapshot runs (monthly etc.): the first column is the month and year the snapshot was taken
+        # (snapshot_month, YYYY-MM), one row per URL per article per month. Every-version runs have no
+        # snapshot date, so they keep revision_timestamp and one row per URL per version.
+        by_month = "snapshot_date" in rows[0]
+        scols = ["snapshot_month" if by_month else "revision_timestamp",
+                 "article", "page_id", "revision_id", "url", "anchor_text", "location"]
+        seen_simple: set[tuple] = set()
+        simple_rows = []
+        for e in dedup:
+            if by_month:
+                e["snapshot_month"] = e["snapshot_date"][:7]
+            k = (e["page_id"] or e["article"], e["snapshot_month"] if by_month else e["revision_id"],
+                 e["canonical_url"])
+            if k not in seen_simple:
+                seen_simple.add(k)
+                simple_rows.append(e)
         with open(prefix + "_simple.csv", "w", newline="", encoding="utf-8") as f:
             w = csv.DictWriter(f, fieldnames=scols, extrasaction="ignore")
             w.writeheader()
-            w.writerows(dedup)
-        print(f"{len(dedup)} rows -> {prefix}_simple.csv", file=sys.stderr)
+            w.writerows(simple_rows)
+        print(f"{len(simple_rows)} rows -> {prefix}_simple.csv", file=sys.stderr)
     if not aggregates:
         return
 
